@@ -168,7 +168,7 @@ func ValidateAccentColor(raw string) (string, error) {
 func validateSupportEmail(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.ContainsFunc(trimmed, func(r rune) bool {
-		return unicode.IsControl(r) || unicode.IsSpace(r) || strings.ContainsRune(`<>\"':`, r)
+		return unicode.IsControl(r) || unicode.IsSpace(r) || strings.ContainsRune(`<>\"':?#&%,`, r)
 	}) {
 		return "", fmt.Errorf("%w: invalid support email %q", ErrInvalidBrand, trimmed)
 	}
@@ -223,10 +223,13 @@ type Templates struct {
 	Brand Brand
 }
 
-// NewTemplates returns a Templates renderer using brand (or DefaultBrand if zero).
+// NewTemplates returns a Templates renderer using brand, filling default Name and AccentColor if empty.
 func NewTemplates(brand Brand) *Templates {
-	if strings.TrimSpace(brand.Name) == "" && strings.TrimSpace(brand.AccentColor) == "" {
-		brand = DefaultBrand()
+	if strings.TrimSpace(brand.Name) == "" {
+		brand.Name = DefaultBrand().Name
+	}
+	if strings.TrimSpace(brand.AccentColor) == "" {
+		brand.AccentColor = DefaultBrandAccentColor
 	}
 	return &Templates{Brand: brand}
 }

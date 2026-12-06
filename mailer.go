@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -213,6 +214,9 @@ func ValidateMessage(msg Message) error {
 	if strings.TrimSpace(msg.HTML) == "" && strings.TrimSpace(msg.Text) == "" {
 		return fmt.Errorf("%w: email must include an HTML or plain-text body", ErrInvalidMessage)
 	}
+	if hasControlChars(msg.IdempotencyKey) {
+		return fmt.Errorf("%w: idempotency key contains control characters", ErrInvalidMessage)
+	}
 	for name, val := range msg.Headers {
 		if name == "" || strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r > '~' || r == ':' }) {
 			return fmt.Errorf("%w: header name %q must be printable ASCII without spaces or colons", ErrInvalidMessage, name)
@@ -224,6 +228,11 @@ func ValidateMessage(msg Message) error {
 	for _, att := range msg.Attachments {
 		if strings.TrimSpace(att.Filename) == "" || hasHeaderBreak(att.Filename) {
 			return fmt.Errorf("%w: attachment filename %q is invalid", ErrInvalidMessage, att.Filename)
+		}
+		if ct := strings.TrimSpace(att.ContentType); ct != "" {
+			if _, _, err := mime.ParseMediaType(ct); err != nil {
+				return fmt.Errorf("%w: attachment %q has invalid content type %q", ErrInvalidMessage, att.Filename, ct)
+			}
 		}
 		if att.ContentID != "" && hasHeaderBreak(att.ContentID) {
 			return fmt.Errorf("%w: attachment content ID %q is invalid", ErrInvalidMessage, att.ContentID)
@@ -244,6 +253,13 @@ func EncodeMIME(msg Message) ([]byte, error) {
 	msgID := strings.TrimSpace(msg.IdempotencyKey)
 	if msgID == "" {
 		msgID = uuid.NewString()
+	} else if !isValidMessageIDLocal(msgID) {
+		return nil, fmt.Errorf("%w: idempotency key %q contains characters not allowed in Message-ID", ErrInvalidMessage, msgID)
+	}
+	for _, att := range msg.Attachments {
+		if strings.TrimSpace(att.Path) != "" && len(att.Data) == 0 {
+			return nil, fmt.Errorf("%w: attachment %q has path %q without inline Data; populate Data before MIME encoding", ErrInvalidMessage, att.Filename, att.Path)
+		}
 	}
 	_, domain, _ := strings.Cut(strings.TrimSpace(msg.From.Email), "@")
 	if domain == "" {
@@ -403,6 +419,18 @@ func formatAddressList(addrs []Address) string {
 
 func hasControlChars(s string) bool {
 	return strings.ContainsFunc(s, unicode.IsControl)
+}
+
+func isValidMessageIDLocal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r <= ' ' || r > '~' || strings.ContainsRune(`<>@"(),:;[]\`, r) {
+			return false
+		}
+	}
+	return true
 }
 
 func hasHeaderBreak(s string) bool {
@@ -625,18 +653,55 @@ func LaravelEmailFromMessage(msg Message) *mail.Email {
 		Tags:    maps.Clone(msg.Tags),
 	}
 	for _, att := range msg.Attachments {
+		ct := normalizedAttachmentContentType(att.ContentType)
+		cid := strings.TrimSpace(att.ContentID)
 		var a mail.Attachment
+		if cid != "" {
+			wire := struct {
+				Data        []byte `json:"data,omitzero"`
+				URL         string `json:"url,omitzero"`
+				Name        string `json:"name,omitzero"`
+				ContentType string `json:"content_type,omitzero"`
+				ContentID   string `json:"content_id,omitzero"`
+			}{
+				Name:        att.Filename,
+				ContentType: ct,
+				ContentID:   cid,
+			}
+			if att.Path != "" {
+				wire.URL = att.Path
+			} else {
+				wire.Data = att.Data
+			}
+			if raw, err := json.Marshal(wire); err == nil {
+				if err := a.UnmarshalJSON(raw); err == nil {
+					email.Attachments = append(email.Attachments, a)
+					continue
+				}
+			}
+		}
 		if att.Path != "" {
 			a = mail.AttachURL(att.Path).As(att.Filename)
 		} else {
 			a = mail.AttachData(att.Data, att.Filename)
 		}
-		if att.ContentType != "" {
-			a = a.WithMime(att.ContentType)
+		if ct != "" {
+			a = a.WithMime(ct)
 		}
 		email.Attachments = append(email.Attachments, a)
 	}
 	return email
+}
+
+func normalizedAttachmentContentType(raw string) string {
+	ct := strings.TrimSpace(raw)
+	if ct == "" {
+		return ""
+	}
+	if _, _, err := mime.ParseMediaType(ct); err != nil {
+		return "application/octet-stream"
+	}
+	return ct
 }
 
 func addressesFromLaravel(in []mail.Address) []Address {

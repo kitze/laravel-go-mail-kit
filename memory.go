@@ -179,6 +179,7 @@ func (b *MemoryInbox) RecordCaptured(rec CapturedMessage) {
 	copy(b.messages[1:], b.messages[:len(b.messages)-1])
 	b.messages[0] = cloneCaptured(rec)
 	if len(b.messages) > b.capacity {
+		clear(b.messages[b.capacity:])
 		b.messages = b.messages[:b.capacity]
 	}
 }
@@ -228,6 +229,7 @@ func (b *MemoryInbox) Clear() int {
 	defer b.mu.Unlock()
 
 	n := len(b.messages)
+	clear(b.messages[:cap(b.messages)])
 	b.messages = b.messages[:0]
 	return n
 }

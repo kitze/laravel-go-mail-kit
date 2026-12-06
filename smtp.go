@@ -154,8 +154,8 @@ func (c SMTPConfig) Validate() (ValidatedSMTPConfig, error) {
 		return ValidatedSMTPConfig{}, fmt.Errorf("%w: MAIL_HOST %q is not a valid hostname or IP address", ErrInvalidConfig, host)
 	}
 
-	encRaw := c.Encryption
-	if encRaw == "" && c.Port == 0 {
+	encRaw := strings.TrimSpace(c.Encryption)
+	if encRaw == "" {
 		encRaw = DefaultMailEncryption
 	}
 	enc, err := ParseSMTPEncryption(encRaw)
@@ -374,12 +374,9 @@ func (m *SMTPMailer) sendRaw(ctx context.Context, from string, recipients []stri
 		return fmt.Errorf("mailkit: smtp finish DATA: %w", err)
 	}
 
-	if err := client.Quit(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("mailkit: smtp QUIT: %w", err)
-	}
+	// DATA was already accepted by the server (250 OK); treat QUIT as best-effort
+	// teardown so connection-close or post-acceptance errors never trigger duplicate failover sends.
+	_ = client.Quit()
 	return nil
 }
 

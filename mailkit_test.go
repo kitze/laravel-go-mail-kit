@@ -874,3 +874,195 @@ func TestLaravelSMTPTransportEndToEnd(t *testing.T) {
 		t.Fatal("BCC must not appear in MIME headers")
 	}
 }
+
+func TestIdempotencyKeyHeaderInjectionAndPathAttachmentGuards(t *testing.T) {
+	t.Parallel()
+
+	// 1. CRLF in IdempotencyKey rejected by ValidateMessage and EncodeMIME.
+	injected := mailkit.Message{
+		From:           mailkit.Addr("sender@example.com"),
+		To:             []mailkit.Address{mailkit.Addr("victim@example.com")},
+		Subject:        "Hello",
+		Text:           "Body",
+		IdempotencyKey: "x@example.com>\r\nBcc: attacker@evil.example\r\nX-Pad: x",
+	}
+	if err := mailkit.ValidateMessage(injected); !errors.Is(err, mailkit.ErrInvalidMessage) {
+		t.Fatalf("ValidateMessage CRLF IdempotencyKey err=%v, want ErrInvalidMessage", err)
+	}
+	if _, err := mailkit.EncodeMIME(injected); !errors.Is(err, mailkit.ErrInvalidMessage) {
+		t.Fatalf("EncodeMIME CRLF IdempotencyKey err=%v, want ErrInvalidMessage", err)
+	}
+
+	// Non-CRLF angle bracket breakout also rejected by EncodeMIME.
+	angleBreakout := injected
+	angleBreakout.IdempotencyKey = "x> <y"
+	if _, err := mailkit.EncodeMIME(angleBreakout); !errors.Is(err, mailkit.ErrInvalidMessage) {
+		t.Fatalf("EncodeMIME angle-bracket IdempotencyKey err=%v, want ErrInvalidMessage", err)
+	}
+
+	// 2. Path-only attachment is allowed by ValidateMessage (for REST providers) but rejected by EncodeMIME.
+	pathOnly := mailkit.Message{
+		From:    mailkit.Addr("sender@example.com"),
+		To:      []mailkit.Address{mailkit.Addr("to@example.com")},
+		Subject: "Invoice",
+		Text:    "Attached",
+		Attachments: []mailkit.Attachment{
+			{Filename: "invoice.pdf", Path: "https://files.example.com/invoice.pdf"},
+		},
+	}
+	if err := mailkit.ValidateMessage(pathOnly); err != nil {
+		t.Fatalf("ValidateMessage should allow URL-backed attachment for REST providers: %v", err)
+	}
+	if _, err := mailkit.EncodeMIME(pathOnly); !errors.Is(err, mailkit.ErrInvalidMessage) {
+		t.Fatalf("EncodeMIME path-only attachment err=%v, want ErrInvalidMessage", err)
+	}
+}
+
+func TestSMTPDefaultEncryptionWithPortAndQuitDropAfter250(t *testing.T) {
+	t.Parallel()
+
+	// 1. Omitted Encryption with explicit Port=587 MUST default to STARTTLS (not plaintext).
+	val, err := (mailkit.SMTPConfig{
+		Host:     "smtp.example.com",
+		Port:     587,
+		Username: "alice",
+		Password: "secret",
+	}).Validate()
+	if err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if val.Encryption != mailkit.EncryptionSTARTTLS {
+		t.Fatalf("omitted Encryption with Port=587 resolved to %q, want %q", val.Encryption, mailkit.EncryptionSTARTTLS)
+	}
+
+	// 2. Server closing immediately after DATA 250 OK (causing QUIT EOF) must not fail delivery or trigger failover.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		write := func(s string) { _, _ = conn.Write([]byte(s)) }
+		write("220 127.0.0.1 ESMTP mock\r\n")
+		reader := bufio.NewReader(conn)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			upper := strings.ToUpper(strings.TrimRight(line, "\r\n"))
+			switch {
+			case strings.HasPrefix(upper, "EHLO") || strings.HasPrefix(upper, "HELO"):
+				write("250 127.0.0.1\r\n")
+			case strings.HasPrefix(upper, "MAIL FROM:") || strings.HasPrefix(upper, "RCPT TO:"):
+				write("250 OK\r\n")
+			case upper == "DATA":
+				write("354 Go ahead\r\n")
+				for {
+					dl, err := reader.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if dl == ".\r\n" || dl == ".\n" {
+						break
+					}
+				}
+				write("250 OK queued\r\n")
+				// Drop connection before QUIT so client.Quit() gets EOF.
+				return
+			}
+		}
+	}()
+
+	mailer, err := mailkit.NewSMTPMailer(mailkit.SMTPConfig{
+		Host:       "127.0.0.1",
+		Port:       ln.Addr().(*net.TCPAddr).Port,
+		Encryption: "none",
+		Timeout:    5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewSMTPMailer: %v", err)
+	}
+
+	backupCalled := false
+	fo := mailkit.NewFailoverMailer(nil, mailer, mailkit.MailerFunc(func(context.Context, mailkit.Message) (mailkit.SendResult, error) {
+		backupCalled = true
+		return mailkit.SendResult{ID: "backup"}, nil
+	}))
+	res, err := fo.Send(context.Background(), mailkit.Message{
+		From:    mailkit.Addr("sender@example.com"),
+		To:      []mailkit.Address{mailkit.Addr("to@example.com")},
+		Subject: "No Duplicate",
+		Text:    "Hello",
+	})
+	if err != nil {
+		t.Fatalf("FailoverMailer.Send after DATA 250 + QUIT EOF failed: %v", err)
+	}
+	if res.Provider != "smtp" || backupCalled {
+		t.Fatalf("expected primary smtp success without backup failover, got res=%+v backupCalled=%v", res, backupCalled)
+	}
+}
+
+func TestLaravelEmailFromMessageContentIDAndInvalidMimeGuard(t *testing.T) {
+	t.Parallel()
+
+	// 1. Inline attachment ContentID is preserved and emitted as multipart/related Content-Id.
+	inlineMsg := mailkit.Message{
+		From:    mailkit.Addr("sender@example.com"),
+		To:      []mailkit.Address{mailkit.Addr("to@example.com")},
+		Subject: "Inline Logo",
+		HTML:    `<p><img src="cid:logo"></p>`,
+		Attachments: []mailkit.Attachment{{
+			Filename:    "logo.png",
+			ContentType: "image/png",
+			ContentID:   "logo",
+			Data:        []byte("PNGDATA"),
+		}},
+	}
+	email := mailkit.LaravelEmailFromMessage(inlineMsg)
+	if len(email.Attachments) != 1 || email.Attachments[0].ContentID() != "logo" {
+		t.Fatalf("expected ContentID=logo preserved, got %+v", email.Attachments)
+	}
+	rawMIME, err := email.MIME(context.Background())
+	if err != nil {
+		t.Fatalf("email.MIME failed: %v", err)
+	}
+	if !strings.Contains(string(rawMIME), "multipart/related") || !strings.Contains(string(rawMIME), "Content-Id: <logo>") {
+		t.Fatalf("expected multipart/related + Content-Id in MIME:\n%s", string(rawMIME))
+	}
+
+	// 2. Malformed attachment ContentType is rejected by ValidateMessage and never panics in LaravelEmailFromMessage + MIME.
+	badMimeMsg := mailkit.Message{
+		From:    mailkit.Addr("sender@example.com"),
+		To:      []mailkit.Address{mailkit.Addr("to@example.com")},
+		Subject: "Bad MIME",
+		Text:    "Hi",
+		Attachments: []mailkit.Attachment{{
+			Filename:    "x.txt",
+			ContentType: "text/plain; broken",
+			Data:        []byte("x"),
+		}},
+	}
+	if err := mailkit.ValidateMessage(badMimeMsg); !errors.Is(err, mailkit.ErrInvalidMessage) {
+		t.Fatalf("ValidateMessage bad ContentType err=%v, want ErrInvalidMessage", err)
+	}
+	safeEmail := mailkit.LaravelEmailFromMessage(badMimeMsg)
+	if _, err := safeEmail.MIME(context.Background()); err != nil {
+		t.Fatalf("safeEmail.MIME should not panic or fail after fallback normalization: %v", err)
+	}
+
+	// 3. Support email rejects mailto: query injection, and NewTemplates preserves LogoURL when Name/AccentColor are empty.
+	if _, err := (mailkit.Brand{SupportEmail: "support@example.com?bcc=evil@attacker.com"}).Validate(); !errors.Is(err, mailkit.ErrInvalidBrand) {
+		t.Fatalf("expected ErrInvalidBrand for mailto query injection, got %v", err)
+	}
+	tpl := mailkit.NewTemplates(mailkit.Brand{LogoURL: "https://acme.example.com/logo.png"})
+	if tpl.Brand.LogoURL != "https://acme.example.com/logo.png" || tpl.Brand.Name != "App" || tpl.Brand.AccentColor != mailkit.DefaultBrandAccentColor {
+		t.Fatalf("NewTemplates unexpectedly dropped Brand fields: %+v", tpl.Brand)
+	}
+}
