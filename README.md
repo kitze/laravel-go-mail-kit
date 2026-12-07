@@ -217,8 +217,10 @@ go get github.com/kitze/laravel-go-mail-kit
 
 ## Key Features
 
-- Unified `Mailer` interface with `SMTPMailer`, `LogMailer`, `FailoverMailer`, and `MemoryInbox` implementations.
-- Seamless adapters (`NewLaravelTransport`, `FromLaravelTransport`) bridging `go.laravel.com/mail` transports.
+- Unified `Mailer` interface with `SMTPMailer`, `MailgunMailer` (US + EU multipart v3 REST API), `FallbackAlertMailer`, `LogMailer`, `FailoverMailer`, and `MemoryInbox` implementations.
+- `FallbackAlertTransport` and `FallbackAlertMailer` wrappers for ops failure alerting that **always propagate the original primary error** (never swallowing failures or masking them when alerting also fails) with automatic recipient loop guards.
+- Shared sender normalization helpers (`NormalizeFrom`, `FormatFrom`, `ResolveFrom`) for `"Display Name <email>"` and `FromAddress`/`FromName` defaults.
+- Seamless adapters (`NewLaravelTransport`, `FromLaravelTransport`, `NewMailgunTransport`) bridging `go.laravel.com/mail` transports.
 - Non-production `/_mail` local preview inbox with HTML/text inspection and attachment capture.
 - Branded transactional HTML and plain-text email templates ready for auth, verification, and notifications.
 
@@ -243,7 +245,51 @@ func Options() laravel.Options {
 }
 
 // Retrieve inside any handler or service:
-// mailer := mailkit.From(r)
+// pkg := mailkit.From(r.Context())
+```
+
+### Mailgun Multipart Transport (v0.2.0)
+
+```go
+mg, err := mailkit.NewMailgunMailer(mailkit.MailgunConfig{
+	APIKey:      os.Getenv("MAILGUN_API_KEY"),
+	Domain:      "mg.example.com",
+	Region:      mailkit.MailgunRegionEU, // or MailgunRegionUS (default)
+	FromAddress: "My App <noreply@mg.example.com>",
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+res, err := mg.Send(ctx, mailkit.Message{
+	To:      []mailkit.Address{mailkit.Addr("user@example.com", "Alice")},
+	Subject: "Welcome",
+	HTML:    "<p>Hello!</p>",
+	Headers: map[string]string{"X-Mailgun-Variables": `{"plan":"pro"}`},
+})
+```
+
+### Ops Failure Alerting Wrapper (v0.2.0)
+
+`FallbackAlertTransport` (for `go.laravel.com/mail.Transport`) and `FallbackAlertMailer` (for `mailkit.Mailer`) alert ops via a callback and/or fallback alert transport whenever primary delivery fails while **always returning the original primary error**:
+
+```go
+guarded := mailkit.NewFallbackAlertTransport(mg.Transport(), mailkit.FallbackAlertTransportConfig{
+	AlertTransport: sesTransport,
+	AlertFrom:      mail.Addr("alerts-bot@example.com", "Mail Fallback"),
+	AlertTo:        []mail.Address{mail.Addr("ops@example.com")},
+	SubjectPrefix:  "[Email failed] ",
+	OnFailure: func(ctx context.Context, failed *mail.Email, primaryErr error) error {
+		return notifyOpsWebhook(ctx, failed.Subject, primaryErr)
+	},
+})
+```
+
+### Sender Normalization Helpers (v0.2.0)
+
+```go
+addr := mailkit.NormalizeFrom("My App <hello@example.com>", "Fallback Name")
+header := mailkit.FormatFrom("hello@example.com", "My App") // `"My App" <hello@example.com>`
 ```
 
 ## Verification

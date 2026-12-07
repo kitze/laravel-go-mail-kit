@@ -17,24 +17,33 @@ import (
 // Config holds mailkit package configuration populated from environment
 // variables or programmatic option callbacks passed to New.
 type Config struct {
-	Host              string
-	Port              int
-	Username          string
-	Password          string
-	Encryption        string
-	SMTPTimeout       time.Duration
-	SMTPMailerName    string
-	SMTPTLSConfig     *tls.Config
-	PreviewEnabled    *bool
-	PreviewPath       string
-	PreviewCapacity   int
-	PreviewMailerName string
-	BrandName         string
-	BrandAccentColor  string
-	BrandLogoURL      string
-	BrandSupportEmail string
-	BrandAppURL       string
-	BrandFooterText   string
+	Host                        string
+	Port                        int
+	Username                    string
+	Password                    string
+	Encryption                  string
+	SMTPTimeout                 time.Duration
+	SMTPMailerName              string
+	SMTPTLSConfig               *tls.Config
+	FromAddress                 string
+	FromName                    string
+	MailgunAPIKey               string
+	MailgunDomain               string
+	MailgunRegion               MailgunRegion
+	MailgunBaseURL              string
+	MailgunAllowInsecureBaseURL bool
+	MailgunTimeout              time.Duration
+	MailgunMailerName           string
+	PreviewEnabled              *bool
+	PreviewPath                 string
+	PreviewCapacity             int
+	PreviewMailerName           string
+	BrandName                   string
+	BrandAccentColor            string
+	BrandLogoURL                string
+	BrandSupportEmail           string
+	BrandAppURL                 string
+	BrandFooterText             string
 }
 
 // DefaultConfig returns Config populated with safe defaults.
@@ -44,6 +53,9 @@ func DefaultConfig() Config {
 		Encryption:        DefaultMailEncryption,
 		SMTPTimeout:       DefaultSMTPTimeout,
 		SMTPMailerName:    DefaultSMTPMailerName,
+		MailgunRegion:     MailgunRegionUS,
+		MailgunTimeout:    DefaultMailgunTimeout,
+		MailgunMailerName: DefaultMailgunMailerName,
 		PreviewPath:       DefaultPreviewPath,
 		PreviewCapacity:   DefaultPreviewCapacity,
 		PreviewMailerName: DefaultPreviewMailer,
@@ -68,6 +80,17 @@ func ConfigFromEnv(env *config.Env) Config {
 	cfg.SMTPTimeout = time.Duration(env.Int("MAIL_SMTP_TIMEOUT_SECS", int(DefaultSMTPTimeout/time.Second))) * time.Second
 	cfg.SMTPMailerName = env.String("MAIL_SMTP_MAILER_NAME", DefaultSMTPMailerName)
 
+	cfg.FromAddress = firstEnvString(env, "MAIL_FROM_ADDRESS", "EMAIL_FROM")
+	cfg.FromName = env.String("MAIL_FROM_NAME", "")
+
+	cfg.MailgunAPIKey = firstEnvString(env, "MAILGUN_API_KEY", "MAILGUN_SECRET")
+	cfg.MailgunDomain = env.String("MAILGUN_DOMAIN", "")
+	cfg.MailgunRegion = MailgunRegion(env.String("MAILGUN_REGION", string(MailgunRegionUS)))
+	cfg.MailgunBaseURL = firstEnvString(env, "MAILGUN_BASE_URL", "MAILGUN_ENDPOINT", "MAILGUN_HOST")
+	cfg.MailgunAllowInsecureBaseURL = env.Bool("MAILGUN_ALLOW_INSECURE_BASE_URL", false)
+	cfg.MailgunTimeout = time.Duration(env.Int("MAILGUN_TIMEOUT_SECS", int(DefaultMailgunTimeout/time.Second))) * time.Second
+	cfg.MailgunMailerName = env.String("MAILGUN_MAILER_NAME", DefaultMailgunMailerName)
+
 	if _, ok := env.Lookup("MAIL_PREVIEW_ENABLED"); ok {
 		v := env.Bool("MAIL_PREVIEW_ENABLED", false)
 		cfg.PreviewEnabled = &v
@@ -85,14 +108,28 @@ func ConfigFromEnv(env *config.Env) Config {
 	return cfg
 }
 
-// String returns a safe debug summary with Password and URL credentials redacted.
+func firstEnvString(env *config.Env, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(env.String(k, "")); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// String returns a safe debug summary with Password, MailgunAPIKey, and URL credentials redacted.
 func (c Config) String() string {
 	pw := ""
 	if c.Password != "" {
 		pw = "[REDACTED]"
 	}
-	return fmt.Sprintf("Config{Host:%q, Port:%d, Username:%q, Password:%q, Encryption:%q, PreviewPath:%q, PreviewCapacity:%d, BrandLogoURL:%q, BrandAppURL:%q}",
-		c.Host, c.Port, c.Username, pw, c.Encryption, c.PreviewPath, c.PreviewCapacity,
+	mgKey := ""
+	if strings.TrimSpace(c.MailgunAPIKey) != "" {
+		mgKey = "[REDACTED]"
+	}
+	return fmt.Sprintf("Config{Host:%q, Port:%d, Username:%q, Password:%q, Encryption:%q, FromAddress:%q, FromName:%q, MailgunAPIKey:%q, MailgunDomain:%q, MailgunRegion:%q, MailgunBaseURL:%q, PreviewPath:%q, PreviewCapacity:%d, BrandLogoURL:%q, BrandAppURL:%q}",
+		c.Host, c.Port, c.Username, pw, c.Encryption, c.FromAddress, c.FromName, mgKey, c.MailgunDomain, c.MailgunRegion,
+		sanitizeURLForDebug(c.MailgunBaseURL), c.PreviewPath, c.PreviewCapacity,
 		sanitizeURLForDebug(c.BrandLogoURL), sanitizeURLForDebug(c.BrandAppURL))
 }
 
@@ -105,15 +142,49 @@ func (c Config) LogValue() slog.Value {
 	if c.Password != "" {
 		pw = "[REDACTED]"
 	}
+	mgKey := ""
+	if strings.TrimSpace(c.MailgunAPIKey) != "" {
+		mgKey = "[REDACTED]"
+	}
 	return slog.GroupValue(
 		slog.String("host", c.Host),
 		slog.Int("port", c.Port),
 		slog.String("username", c.Username),
 		slog.String("password", pw),
 		slog.String("encryption", c.Encryption),
+		slog.String("from_address", c.FromAddress),
+		slog.String("from_name", c.FromName),
+		slog.String("mailgun_api_key", mgKey),
+		slog.String("mailgun_domain", c.MailgunDomain),
+		slog.String("mailgun_region", string(c.MailgunRegion)),
+		slog.String("mailgun_base_url", sanitizeURLForDebug(c.MailgunBaseURL)),
 		slog.String("preview_path", c.PreviewPath),
 		slog.Int("preview_capacity", c.PreviewCapacity),
 	)
+}
+
+// DefaultFrom resolves FromAddress and FromName using NormalizeFrom.
+func (c Config) DefaultFrom() Address {
+	return NormalizeFrom(c.FromAddress, c.FromName)
+}
+
+// MailgunConfig extracts a MailgunConfig from c.
+func (c Config) MailgunConfig() MailgunConfig {
+	return MailgunConfig{
+		APIKey:               c.MailgunAPIKey,
+		Domain:               c.MailgunDomain,
+		Region:               c.MailgunRegion,
+		BaseURL:              c.MailgunBaseURL,
+		AllowInsecureBaseURL: c.MailgunAllowInsecureBaseURL,
+		Timeout:              c.MailgunTimeout,
+		FromAddress:          c.FromAddress,
+		FromName:             c.FromName,
+	}
+}
+
+// NormalizedMailgunMailerName returns the sanitized Mailgun mailer name.
+func (c Config) NormalizedMailgunMailerName() string {
+	return normalizeMailerName(c.MailgunMailerName, DefaultMailgunMailerName)
 }
 
 // SMTPConfig extracts an SMTPConfig from c.
@@ -208,6 +279,7 @@ type Package struct {
 	configure []func(*Config)
 	cfg       Config
 	smtp      *SMTPMailer
+	mailgun   *MailgunMailer
 	inbox     *MemoryInbox
 	brand     Brand
 	templates *Templates
@@ -237,6 +309,14 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		return err
 	}
 
+	var mgMailer *MailgunMailer
+	if strings.TrimSpace(cfg.MailgunAPIKey) != "" || strings.TrimSpace(cfg.MailgunDomain) != "" {
+		mgMailer, err = NewMailgunMailer(cfg.MailgunConfig())
+		if err != nil {
+			return err
+		}
+	}
+
 	brand := BrandFromConfig(cfg, app.Config())
 	if _, err := brand.Validate(); err != nil {
 		return err
@@ -246,6 +326,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 
 	p.cfg = cfg
 	p.smtp = smtpMailer
+	p.mailgun = mgMailer
 	p.inbox = inbox
 	p.brand = brand
 	p.templates = NewTemplates(brand)
@@ -253,6 +334,9 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	app.Services(p)
 	app.Mailer(cfg.NormalizedSMTPMailerName(), NewSMTPTransport(smtpMailer))
 	app.Mailer(cfg.NormalizedPreviewMailerName(), NewPreviewTransport(inbox))
+	if mgMailer != nil {
+		app.Mailer(cfg.NormalizedMailgunMailerName(), NewMailgunTransport(mgMailer))
+	}
 
 	if IsPreviewAllowed(cfg, app.Config().App.Env) {
 		app.Bare(p.mountPreviewRoutes)
@@ -271,6 +355,9 @@ func (p *Package) Config() Config { return p.cfg }
 
 // SMTP returns the configured *SMTPMailer.
 func (p *Package) SMTP() *SMTPMailer { return p.smtp }
+
+// Mailgun returns the configured *MailgunMailer, or nil when Mailgun is not configured.
+func (p *Package) Mailgun() *MailgunMailer { return p.mailgun }
 
 // Inbox returns the in-memory preview *MemoryInbox.
 func (p *Package) Inbox() *MemoryInbox { return p.inbox }

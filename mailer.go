@@ -80,6 +80,53 @@ func ParseAddress(raw string) Address {
 	return Address{Email: trimmed}
 }
 
+// NormalizeFrom normalizes a sender address and optional display name into an Address.
+//
+// address may be a bare email ("hello@example.com") or an RFC 5322 display-name
+// address (`"My App" <hello@example.com>` or `My App <hello@example.com>`).
+// If address already embeds a display name, that embedded name is preserved;
+// otherwise name is used (with surrounding whitespace and double quotes trimmed).
+// If address contains no email, NormalizeFrom returns the zero Address.
+func NormalizeFrom(address, name string) Address {
+	parsed := ParseAddress(address)
+	if parsed.IsZero() {
+		return Address{}
+	}
+	parsed.Name = cleanDisplayName(parsed.Name)
+	if parsed.Name == "" {
+		parsed.Name = cleanDisplayName(name)
+	}
+	return parsed
+}
+
+// FormatFrom normalizes address and name via NormalizeFrom and returns the
+// RFC 5322 formatted header string, or "" when no email address is present.
+func FormatFrom(address, name string) string {
+	addr := NormalizeFrom(address, name)
+	if addr.IsZero() {
+		return ""
+	}
+	return addr.String()
+}
+
+// ResolveFrom resolves an explicit sender Address against fallback defaultAddress
+// and defaultName strings, normalizing embedded `"Display Name <email>"` values
+// in either input.
+func ResolveFrom(explicit Address, defaultAddress, defaultName string) Address {
+	if !explicit.IsZero() {
+		return NormalizeFrom(explicit.Email, explicit.Name)
+	}
+	return NormalizeFrom(defaultAddress, defaultName)
+}
+
+func cleanDisplayName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	}
+	return trimmed
+}
+
 // String formats the address for RFC 5322 email headers.
 func (a Address) String() string {
 	email := strings.TrimSpace(a.Email)
