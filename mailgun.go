@@ -190,7 +190,7 @@ func (c MailgunConfig) Validate() (ValidatedMailgunConfig, error) {
 	if parsed.User != nil {
 		return ValidatedMailgunConfig{}, fmt.Errorf("%w: Mailgun BaseURL must not contain embedded credentials", ErrInvalidConfig)
 	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return ValidatedMailgunConfig{}, fmt.Errorf("%w: Mailgun BaseURL must not contain query or fragment", ErrInvalidConfig)
 	}
 	host := parsed.Hostname()
@@ -371,13 +371,17 @@ func (m *MailgunMailer) Send(ctx context.Context, msg Message) (SendResult, erro
 	}
 	for _, att := range msg.Attachments {
 		fieldName := "attachment"
-		if strings.TrimSpace(att.ContentID) != "" {
+		partFilename := att.Filename
+		if cid := strings.TrimSpace(att.ContentID); cid != "" {
 			fieldName = "inline"
+			if unbracketed := strings.TrimSuffix(strings.TrimPrefix(cid, "<"), ">"); unbracketed != "" {
+				partFilename = unbracketed
+			}
 		}
 		h := make(textproto.MIMEHeader)
 		h.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{
 			"name":     fieldName,
-			"filename": att.Filename,
+			"filename": partFilename,
 		}))
 		h.Set("Content-Type", att.EffectiveContentType())
 		part, err := w.CreatePart(h)
@@ -392,7 +396,10 @@ func (m *MailgunMailer) Send(ctx context.Context, msg Message) (SendResult, erro
 		return SendResult{}, fmt.Errorf("mailkit: mailgun finalize multipart body: %w", err)
 	}
 
-	endpoint := fmt.Sprintf("%s/v3/%s/messages", m.cfg.BaseURL, url.PathEscape(m.cfg.Domain))
+	endpoint, err := url.JoinPath(m.cfg.BaseURL, "v3", m.cfg.Domain, "messages")
+	if err != nil {
+		return SendResult{}, fmt.Errorf("mailkit: mailgun endpoint: %w", err)
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, m.cfg.Timeout)
 	defer cancel()
 
@@ -411,15 +418,26 @@ func (m *MailgunMailer) Send(ctx context.Context, msg Message) (SendResult, erro
 	defer resp.Body.Close()
 
 	const maxResponseBody = 4 << 20
+	accepted := resp.StatusCode >= 200 && resp.StatusCode < 300
+	sentAt := time.Now().UTC()
+
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
+		if accepted {
+			return SendResult{Provider: "mailgun", SentAt: sentAt},
+				fmt.Errorf("%w: mailkit: mailgun read response (HTTP %d): %w", ErrDeliveryUnknown, resp.StatusCode, err)
+		}
 		return SendResult{}, fmt.Errorf("mailkit: mailgun read response: %w", err)
 	}
 	if len(respBody) > maxResponseBody {
+		if accepted {
+			return SendResult{Provider: "mailgun", SentAt: sentAt},
+				fmt.Errorf("%w: mailkit: mailgun response body exceeds %d bytes (HTTP %d)", ErrDeliveryUnknown, maxResponseBody, resp.StatusCode)
+		}
 		return SendResult{}, fmt.Errorf("mailkit: mailgun response body exceeds %d bytes", maxResponseBody)
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if !accepted {
 		var errPayload struct {
 			Message string `json:"message"`
 		}
@@ -437,18 +455,18 @@ func (m *MailgunMailer) Send(ctx context.Context, msg Message) (SendResult, erro
 	}
 	if len(bytes.TrimSpace(respBody)) > 0 {
 		if err := json.Unmarshal(respBody, &parsed); err != nil {
-			return SendResult{}, &MailgunError{
+			return SendResult{Provider: "mailgun", SentAt: sentAt}, fmt.Errorf("%w: %w", ErrDeliveryUnknown, &MailgunError{
 				HTTPStatus: resp.StatusCode,
 				Message:    fmt.Sprintf("invalid JSON response: %v", err),
 				Body:       truncateMailgunBody(respBody),
-			}
+			})
 		}
 	}
 
 	return SendResult{
 		ID:       strings.TrimSpace(parsed.ID),
 		Provider: "mailgun",
-		SentAt:   time.Now().UTC(),
+		SentAt:   sentAt,
 	}, nil
 }
 

@@ -264,6 +264,10 @@ var inboxHTMLTmpl = template.Must(template.New("mailkit_inbox").Parse(`<!DOCTYPE
     .meta-table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); }
     .meta-table th, .meta-table td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; vertical-align: top; }
     .meta-table th { width: 220px; color: var(--muted); font-weight: 600; }
+    .error-banner { padding: 10px 16px; background: #fef2f2; color: #991b1b; border-bottom: 1px solid #fecaca; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    @media (prefers-color-scheme: dark) {
+      .error-banner { background: #450a0a; color: #fecaca; border-bottom-color: #7f1d1d; }
+    }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -278,6 +282,7 @@ var inboxHTMLTmpl = template.Must(template.New("mailkit_inbox").Parse(`<!DOCTYPE
       <button type="button" class="btn btn-danger" id="btn-clear">Clear All</button>
     </div>
   </header>
+  <div id="error-banner" class="error-banner hidden" role="alert"></div>
   <main>
     <aside id="msg-list">
       {{- if not .Messages}}
@@ -341,11 +346,36 @@ var inboxHTMLTmpl = template.Must(template.New("mailkit_inbox").Parse(`<!DOCTYPE
       const listEl = document.getElementById("msg-list");
       const detailEl = document.getElementById("detail-pane");
       const countEl = document.getElementById("msg-count");
+      const errorEl = document.getElementById("error-banner");
       function el(tag, className, text) {
         const node = document.createElement(tag);
         if (className) node.className = className;
         if (text !== undefined && text !== null) node.textContent = String(text);
         return node;
+      }
+      function showError(message) {
+        errorEl.textContent = String(message);
+        errorEl.classList.remove("hidden");
+      }
+      function clearError() {
+        errorEl.textContent = "";
+        errorEl.classList.add("hidden");
+      }
+      async function requestJSON(url, options) {
+        let res;
+        try {
+          res = await fetch(url, options);
+        } catch (err) {
+          throw new Error("Network request failed: " + (err && err.message ? err.message : String(err)));
+        }
+        if (!res.ok) {
+          throw new Error("Request failed with HTTP " + res.status);
+        }
+        try {
+          return await res.json();
+        } catch (err) {
+          throw new Error("Invalid JSON response: " + (err && err.message ? err.message : String(err)));
+        }
       }
       function renderList() {
         countEl.textContent = String(messages.length);
@@ -371,13 +401,36 @@ var inboxHTMLTmpl = template.Must(template.New("mailkit_inbox").Parse(`<!DOCTYPE
         const head = el("div", "detail-head");
         const titleRow = el("div", "detail-title-row");
         titleRow.appendChild(el("h2", "", msg.subject || "(no subject)"));
+        const actions = el("div", "actions");
+        const encodedId = encodeURIComponent(msg.id);
+        const rawHTML = el("a", "btn", "Raw HTML");
+        rawHTML.href = API_BASE + "/" + encodedId;
+        rawHTML.target = "_blank";
+        rawHTML.rel = "noopener";
+        actions.appendChild(rawHTML);
+        const rawText = el("a", "btn", "Raw Text");
+        rawText.href = API_BASE + "/" + encodedId + "/text";
+        rawText.target = "_blank";
+        rawText.rel = "noopener";
+        actions.appendChild(rawText);
         const delBtn = el("button", "btn btn-danger", "Delete");
         delBtn.type = "button";
+        delBtn.id = "btn-delete";
+        delBtn.dataset.id = msg.id;
         delBtn.addEventListener("click", async () => {
-          await fetch(API_BASE + "/api/messages/" + encodeURIComponent(msg.id), { method: "DELETE" });
-          await loadMessages();
+          try {
+            await requestJSON(API_BASE + "/api/messages/" + encodeURIComponent(msg.id), {
+              method: "DELETE",
+              headers: { "Accept": "application/json" }
+            });
+            clearError();
+            await loadMessages();
+          } catch (err) {
+            showError("Failed to delete message: " + err.message);
+          }
         });
-        titleRow.appendChild(delBtn);
+        actions.appendChild(delBtn);
+        titleRow.appendChild(actions);
         head.appendChild(titleRow);
         const meta = el("div", "detail-meta");
         for (const [k, v] of [["ID", msg.id], ["From", msg.from], ["To", (msg.to || []).join(", ")], ["CC", (msg.cc || []).join(", ")], ["BCC", (msg.bcc || []).join(", ")]]) {
@@ -428,19 +481,30 @@ var inboxHTMLTmpl = template.Must(template.New("mailkit_inbox").Parse(`<!DOCTYPE
         detailEl.appendChild(body);
       }
       async function loadMessages() {
-        const res = await fetch(API_BASE + "/api/messages", { headers: { "Accept": "application/json" } });
-        if (!res.ok) return;
-        const data = await res.json();
-        messages = data.messages || [];
-        if (!messages.some((m) => m.id === selectedId)) selectedId = messages.length ? messages[0].id : null;
-        renderList();
-        renderDetail(messages.find((m) => m.id === selectedId) || null);
+        try {
+          const data = await requestJSON(API_BASE + "/api/messages", { headers: { "Accept": "application/json" } });
+          clearError();
+          messages = Array.isArray(data && data.messages) ? data.messages : [];
+          if (!messages.some((m) => m.id === selectedId)) selectedId = messages.length ? messages[0].id : null;
+          renderList();
+          renderDetail(messages.find((m) => m.id === selectedId) || null);
+        } catch (err) {
+          showError("Failed to load messages: " + err.message);
+        }
       }
       document.getElementById("btn-refresh").addEventListener("click", loadMessages);
       document.getElementById("btn-clear").addEventListener("click", async () => {
-        await fetch(API_BASE + "/clear", { method: "POST" });
-        selectedId = null;
-        await loadMessages();
+        try {
+          await requestJSON(API_BASE + "/clear", {
+            method: "POST",
+            headers: { "Accept": "application/json" }
+          });
+          clearError();
+          selectedId = null;
+          await loadMessages();
+        } catch (err) {
+          showError("Failed to clear messages: " + err.message);
+        }
       });
       loadMessages();
     })();

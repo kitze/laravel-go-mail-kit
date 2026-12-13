@@ -448,6 +448,10 @@ func TestSMTPMailerPlainSTARTTLSAndTLS(t *testing.T) {
 			if strings.Contains(captured.data, "bcc@example.com") {
 				t.Fatal("BCC must not appear in MIME data")
 			}
+			wantMsgID := "Message-ID: <" + res.ID + "@example.com>"
+			if !strings.Contains(captured.data, wantMsgID) {
+				t.Fatalf("captured MIME missing %q:\n%s", wantMsgID, captured.data)
+			}
 		})
 	}
 }

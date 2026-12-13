@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"time"
@@ -237,6 +238,12 @@ func (m *SMTPMailer) String() string {
 
 // Send encodes msg as MIME and delivers it to the configured SMTP server.
 func (m *SMTPMailer) Send(ctx context.Context, msg Message) (SendResult, error) {
+	id := strings.TrimSpace(msg.IdempotencyKey)
+	if id == "" {
+		id = uuid.NewString()
+		msg.IdempotencyKey = id
+	}
+
 	rawMIME, err := EncodeMIME(msg)
 	if err != nil {
 		return SendResult{}, err
@@ -251,10 +258,6 @@ func (m *SMTPMailer) Send(ctx context.Context, msg Message) (SendResult, error) 
 		return SendResult{}, err
 	}
 
-	id := strings.TrimSpace(msg.IdempotencyKey)
-	if id == "" {
-		id = uuid.NewString()
-	}
 	return SendResult{
 		ID:       id,
 		Provider: "smtp",
@@ -301,7 +304,7 @@ func (m *SMTPMailer) sendRaw(ctx context.Context, from string, recipients []stri
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
-		return fmt.Errorf("mailkit: smtp dial %s: %w", addr, err)
+		return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp dial %s: %w", addr, err))
 	}
 
 	deadline := time.Now().Add(m.cfg.Timeout)
@@ -320,23 +323,23 @@ func (m *SMTPMailer) sendRaw(ctx context.Context, from string, recipients []stri
 
 	client, err := smtp.NewClient(conn, m.cfg.Host)
 	if err != nil {
-		return fmt.Errorf("mailkit: smtp client init: %w", err)
+		return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp client init: %w", err))
 	}
 	defer func() { _ = client.Close() }()
 
 	if m.cfg.LocalName != "" {
 		if err := client.Hello(m.cfg.LocalName); err != nil {
-			return fmt.Errorf("mailkit: smtp hello: %w", err)
+			return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp hello: %w", err))
 		}
 	}
 
 	if m.cfg.Encryption == EncryptionSTARTTLS {
 		ok, _ := client.Extension("STARTTLS")
 		if !ok {
-			return errors.New("mailkit: smtp server does not advertise STARTTLS")
+			return normalizeSMTPErr(ctx, errors.New("mailkit: smtp server does not advertise STARTTLS"))
 		}
 		if err := client.StartTLS(tlsCfg); err != nil {
-			return fmt.Errorf("mailkit: smtp starttls: %w", err)
+			return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp starttls: %w", err))
 		}
 	}
 
@@ -349,35 +352,49 @@ func (m *SMTPMailer) sendRaw(ctx context.Context, from string, recipients []stri
 			}
 		}
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("mailkit: smtp auth: %w", err)
+			return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp auth: %w", err))
 		}
 	}
 
 	if err := client.Mail(from); err != nil {
-		return fmt.Errorf("mailkit: smtp MAIL FROM: %w", err)
+		return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp MAIL FROM: %w", err))
 	}
 	for _, rcpt := range recipients {
 		if err := client.Rcpt(rcpt); err != nil {
-			return fmt.Errorf("mailkit: smtp RCPT TO %s: %w", rcpt, err)
+			return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp RCPT TO %s: %w", rcpt, err))
 		}
 	}
 
 	wc, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("mailkit: smtp DATA: %w", err)
+		return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp DATA: %w", err))
 	}
 	if _, err := wc.Write(rawMIME); err != nil {
 		_ = wc.Close()
-		return fmt.Errorf("mailkit: smtp write body: %w", err)
+		return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp write body: %w", err))
 	}
 	if err := wc.Close(); err != nil {
-		return fmt.Errorf("mailkit: smtp finish DATA: %w", err)
+		var protoErr *textproto.Error
+		if errors.As(err, &protoErr) {
+			return normalizeSMTPErr(ctx, fmt.Errorf("mailkit: smtp finish DATA: %w", err))
+		}
+		return normalizeSMTPErr(ctx, fmt.Errorf("%w: mailkit: smtp finish DATA: %w", ErrDeliveryUnknown, err))
 	}
 
 	// DATA was already accepted by the server (250 OK); treat QUIT as best-effort
 	// teardown so connection-close or post-acceptance errors never trigger duplicate failover sends.
 	_ = client.Quit()
 	return nil
+}
+
+func normalizeSMTPErr(ctx context.Context, opErr error) error {
+	if opErr == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(opErr, ctxErr) {
+		return errors.Join(ctxErr, opErr)
+	}
+	return opErr
 }
 
 func (m *SMTPMailer) tlsConfig() *tls.Config {

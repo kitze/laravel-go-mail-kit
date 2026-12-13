@@ -99,12 +99,6 @@ func (b *MemoryInbox) Send(_ context.Context, msg Message) (SendResult, error) {
 
 // Record stores msg at the front of the inbox, evicting the oldest entry if full.
 func (b *MemoryInbox) Record(msg Message) CapturedMessage {
-	id := strings.TrimSpace(msg.IdempotencyKey)
-	if id == "" {
-		n := b.seq.Add(1)
-		id = fmt.Sprintf("preview-%d", n)
-	}
-
 	atts := make([]CapturedAttachment, 0, len(msg.Attachments))
 	for _, a := range msg.Attachments {
 		atts = append(atts, CapturedAttachment{
@@ -116,7 +110,7 @@ func (b *MemoryInbox) Record(msg Message) CapturedMessage {
 	}
 
 	rec := CapturedMessage{
-		ID:          id,
+		ID:          strings.TrimSpace(msg.IdempotencyKey),
 		From:        msg.From.String(),
 		To:          formatAddresses(msg.To),
 		CC:          formatAddresses(msg.CC),
@@ -130,18 +124,11 @@ func (b *MemoryInbox) Record(msg Message) CapturedMessage {
 		Attachments: atts,
 		ReceivedAt:  time.Now().UTC().Unix(),
 	}
-	b.RecordCaptured(rec)
-	return rec
+	return b.recordCaptured(rec)
 }
 
 // RecordLaravelEmail converts and stores a rendered go.laravel.com/mail.Email.
 func (b *MemoryInbox) RecordLaravelEmail(email *mail.Email) CapturedMessage {
-	id := strings.TrimSpace(email.ID)
-	if id == "" {
-		n := b.seq.Add(1)
-		id = fmt.Sprintf("preview-%d", n)
-	}
-
 	atts := make([]CapturedAttachment, 0, len(email.Attachments))
 	for _, a := range email.Attachments {
 		atts = append(atts, CapturedAttachment{
@@ -152,7 +139,7 @@ func (b *MemoryInbox) RecordLaravelEmail(email *mail.Email) CapturedMessage {
 	}
 
 	rec := CapturedMessage{
-		ID:          id,
+		ID:          strings.TrimSpace(email.ID),
 		From:        email.From.String(),
 		To:          formatLaravelAddresses(email.To),
 		CC:          formatLaravelAddresses(email.CC),
@@ -166,22 +153,60 @@ func (b *MemoryInbox) RecordLaravelEmail(email *mail.Email) CapturedMessage {
 		Attachments: atts,
 		ReceivedAt:  time.Now().UTC().Unix(),
 	}
-	b.RecordCaptured(rec)
-	return rec
+	return b.recordCaptured(rec)
 }
 
-// RecordCaptured inserts a pre-built CapturedMessage at the front of the inbox.
+// RecordCaptured inserts a pre-built CapturedMessage at the front of the inbox,
+// ensuring its ID is unique among currently retained records.
 func (b *MemoryInbox) RecordCaptured(rec CapturedMessage) {
+	b.recordCaptured(rec)
+}
+
+func (b *MemoryInbox) recordCaptured(rec CapturedMessage) CapturedMessage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	rec = cloneCaptured(rec)
+	rec.ID = b.allocateUniqueIDLocked(rec.ID)
+
 	b.messages = append(b.messages, CapturedMessage{})
 	copy(b.messages[1:], b.messages[:len(b.messages)-1])
-	b.messages[0] = cloneCaptured(rec)
+	b.messages[0] = rec
 	if len(b.messages) > b.capacity {
 		clear(b.messages[b.capacity:])
 		b.messages = b.messages[:b.capacity]
 	}
+	return cloneCaptured(rec)
+}
+
+func (b *MemoryInbox) allocateUniqueIDLocked(requested string) string {
+	base := strings.TrimSpace(requested)
+	if base == "" {
+		for {
+			candidate := fmt.Sprintf("preview-%d", b.seq.Add(1))
+			if !b.hasIDLocked(candidate) {
+				return candidate
+			}
+		}
+	}
+	if !b.hasIDLocked(base) {
+		return base
+	}
+	for suffix := 2; ; suffix++ {
+		candidate := fmt.Sprintf("%s-%d", base, suffix)
+		if !b.hasIDLocked(candidate) {
+			return candidate
+		}
+	}
+}
+
+func (b *MemoryInbox) hasIDLocked(id string) bool {
+	for _, m := range b.messages {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // List returns a copy of all captured messages ordered newest-first.

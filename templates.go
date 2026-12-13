@@ -810,23 +810,28 @@ func (t *Templates) Changelog(data ChangelogData) (RenderedEmail, error) {
 		greeting = fmt.Sprintf("Hello %s,", name)
 	}
 
+	feats := nonEmptyLines(data.MajorFeatures)
+	fixes := nonEmptyLines(data.BugFixes)
 	var sections []templateSection
-	if feats := nonEmptyLines(data.MajorFeatures); len(feats) > 0 {
+	if len(feats) > 0 {
 		sections = append(sections, templateSection{Title: "New Features", Items: feats})
 	}
-	if fixes := nonEmptyLines(data.BugFixes); len(fixes) > 0 {
+	if len(fixes) > 0 {
 		sections = append(sections, templateSection{Title: "Bug Fixes", Items: fixes})
+	}
+
+	intro := fmt.Sprintf("We're excited to announce version %s. Here's what's new:", version)
+	if releaseDate != "" {
+		intro = fmt.Sprintf("We're excited to announce version %s on %s. Here's what's new:", version, releaseDate)
 	}
 
 	return t.render(subject, layoutModel{
 		Preheader: fmt.Sprintf("%s v%s Release — %d new features and %d bug fixes",
-			brand.Name, version, len(data.MajorFeatures), len(data.BugFixes)),
-		Heading:  heading,
-		ShowBeta: data.ShowBetaBadge,
-		Greeting: greeting,
-		Paragraphs: []string{
-			fmt.Sprintf("We're excited to announce version %s on %s. Here's what's new:", version, releaseDate),
-		},
+			brand.Name, version, len(feats), len(fixes)),
+		Heading:    heading,
+		ShowBeta:   data.ShowBetaBadge,
+		Greeting:   greeting,
+		Paragraphs: []string{intro},
 		Sections:   sections,
 		CTA:        cta,
 		SafetyNote: fmt.Sprintf("Thank you for using %s.", brand.Name),

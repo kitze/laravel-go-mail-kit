@@ -37,6 +37,7 @@ var (
 	ErrInvalidTemplateURL = errors.New("mailkit: invalid template URL")
 	ErrInvalidBrand       = errors.New("mailkit: invalid brand configuration")
 	ErrNoMailers          = errors.New("mailkit: failover mailer has no configured mailers")
+	ErrDeliveryUnknown    = errors.New("mailkit: delivery outcome unknown")
 )
 
 // Address represents an email address with an optional display name.
@@ -314,31 +315,64 @@ func EncodeMIME(msg Message) ([]byte, error) {
 	}
 
 	var out bytes.Buffer
-	writeHeader := func(name, value string) {
-		fmt.Fprintf(&out, "%s: %s\r\n", name, value)
+	writeRawHeader := func(line string) {
+		out.WriteString(line)
+		out.WriteString("\r\n")
+	}
+	writeHeader := func(name, value string) error {
+		line, err := foldUnstructuredHeader(name, value)
+		if err != nil {
+			return err
+		}
+		writeRawHeader(line)
+		return nil
 	}
 
-	writeHeader("Message-ID", "<"+msgID+"@"+domain+">")
-	writeHeader("Date", time.Now().UTC().Format(time.RFC1123Z))
-	writeHeader("From", msg.From.String())
+	msgIDHeader := "Message-ID: <" + msgID + "@" + domain + ">"
+	if len(msgIDHeader) > mimeHardLineLimit {
+		return nil, fmt.Errorf("%w: Message-ID header exceeds RFC 5322 %d-byte line limit", ErrInvalidMessage, mimeHardLineLimit)
+	}
+	writeRawHeader(msgIDHeader)
+	writeRawHeader("Date: " + time.Now().UTC().Format(time.RFC1123Z))
+	fromHeader, err := foldAddressListHeader("From", []Address{msg.From})
+	if err != nil {
+		return nil, err
+	}
+	writeRawHeader(fromHeader)
 	if len(msg.To) > 0 {
-		writeHeader("To", formatAddressList(msg.To))
+		h, err := foldAddressListHeader("To", msg.To)
+		if err != nil {
+			return nil, err
+		}
+		writeRawHeader(h)
 	}
 	if len(msg.CC) > 0 {
-		writeHeader("Cc", formatAddressList(msg.CC))
+		h, err := foldAddressListHeader("Cc", msg.CC)
+		if err != nil {
+			return nil, err
+		}
+		writeRawHeader(h)
 	}
 	if len(msg.ReplyTo) > 0 {
-		writeHeader("Reply-To", formatAddressList(msg.ReplyTo))
+		h, err := foldAddressListHeader("Reply-To", msg.ReplyTo)
+		if err != nil {
+			return nil, err
+		}
+		writeRawHeader(h)
 	}
-	writeHeader("Subject", mime.QEncoding.Encode("utf-8", msg.Subject))
+	if err := writeHeader("Subject", mime.QEncoding.Encode("utf-8", msg.Subject)); err != nil {
+		return nil, err
+	}
 
 	for _, name := range slices.Sorted(maps.Keys(msg.Headers)) {
 		if isReservedHeader(name) {
 			continue
 		}
-		writeHeader(name, mime.QEncoding.Encode("utf-8", msg.Headers[name]))
+		if err := writeHeader(name, mime.QEncoding.Encode("utf-8", msg.Headers[name])); err != nil {
+			return nil, err
+		}
 	}
-	writeHeader("MIME-Version", "1.0")
+	writeRawHeader("MIME-Version: 1.0")
 
 	var inlineIdx, attachedIdx []int
 	for i, att := range msg.Attachments {
@@ -366,7 +400,9 @@ func EncodeMIME(msg Message) ([]byte, error) {
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(body.header)) {
-		writeHeader(name, body.header.Get(name))
+		if err := writeHeader(name, body.header.Get(name)); err != nil {
+			return nil, err
+		}
 	}
 	out.WriteString("\r\n")
 	out.Write(body.body)
@@ -456,6 +492,226 @@ func buildMultipart(subtype string, parts []mimePart) mimePart {
 	}
 }
 
+const (
+	mimeSoftLineLimit = 78
+	mimeHardLineLimit = 998
+)
+
+func isFoldableSpace(s string, i int) bool {
+	if i <= 0 || i+1 >= len(s) {
+		return false
+	}
+	if s[i] != ' ' && s[i] != '\t' {
+		return false
+	}
+	prev := s[i-1]
+	next := s[i+1]
+	return prev != ' ' && prev != '\t' && next != ' ' && next != '\t'
+}
+
+func foldUnstructuredHeader(name, value string) (string, error) {
+	prefix := name + ": "
+	if len(prefix)+len(value) <= mimeSoftLineLimit {
+		return prefix + value, nil
+	}
+
+	var out strings.Builder
+	out.WriteString(prefix)
+	lineLen := len(prefix)
+	rest := value
+	firstChunk := true
+
+	for len(rest) > 0 {
+		if lineLen+len(rest) <= mimeSoftLineLimit {
+			out.WriteString(rest)
+			break
+		}
+
+		maxChunk := mimeSoftLineLimit - lineLen
+		splitIdx := -1
+		firstFoldable := -1
+		for i := 0; i < len(rest); i++ {
+			if !isFoldableSpace(rest, i) {
+				continue
+			}
+			if firstFoldable == -1 {
+				firstFoldable = i
+			}
+			if i <= maxChunk {
+				splitIdx = i
+			} else if splitIdx != -1 {
+				break
+			}
+		}
+
+		if splitIdx != -1 {
+			out.WriteString(rest[:splitIdx])
+			out.WriteString("\r\n")
+			out.WriteByte(rest[splitIdx])
+			rest = rest[splitIdx+1:]
+			lineLen = 1
+			firstChunk = false
+			continue
+		}
+
+		if firstChunk && lineLen > 1 && len(rest)+1 <= mimeHardLineLimit &&
+			(firstFoldable == -1 || firstFoldable+1 <= mimeSoftLineLimit || lineLen+firstFoldable > mimeHardLineLimit) {
+			s := out.String()
+			out.Reset()
+			out.WriteString(strings.TrimSuffix(s, " "))
+			out.WriteString("\r\n ")
+			lineLen = 1
+			firstChunk = false
+			continue
+		}
+
+		if firstFoldable != -1 {
+			if lineLen+firstFoldable > mimeHardLineLimit {
+				return "", fmt.Errorf("%w: header %q exceeds RFC 5322 %d-byte line limit", ErrInvalidMessage, name, mimeHardLineLimit)
+			}
+			out.WriteString(rest[:firstFoldable])
+			out.WriteString("\r\n")
+			out.WriteByte(rest[firstFoldable])
+			rest = rest[firstFoldable+1:]
+			lineLen = 1
+			firstChunk = false
+			continue
+		}
+
+		if lineLen+len(rest) > mimeHardLineLimit {
+			return "", fmt.Errorf("%w: header %q exceeds RFC 5322 %d-byte line limit", ErrInvalidMessage, name, mimeHardLineLimit)
+		}
+		out.WriteString(rest)
+		break
+	}
+
+	result := out.String()
+	for line := range strings.SplitSeq(result, "\r\n") {
+		if len(line) > mimeHardLineLimit {
+			return "", fmt.Errorf("%w: header %q exceeds RFC 5322 %d-byte line limit", ErrInvalidMessage, name, mimeHardLineLimit)
+		}
+	}
+	return result, nil
+}
+
+func foldSingleAddress(addrStr string) (string, error) {
+	if len(addrStr) <= mimeSoftLineLimit {
+		return addrStr, nil
+	}
+	var out strings.Builder
+	lineLen := 1 // worst-case continuation indent
+	rest := addrStr
+	for len(rest) > 0 {
+		if lineLen+len(rest) <= mimeSoftLineLimit {
+			out.WriteString(rest)
+			break
+		}
+		maxChunk := mimeSoftLineLimit - lineLen
+		splitIdx := -1
+		firstFoldable := -1
+		for i := 0; i < len(rest); i++ {
+			if !isFoldableSpace(rest, i) {
+				continue
+			}
+			if firstFoldable == -1 {
+				firstFoldable = i
+			}
+			if i <= maxChunk {
+				splitIdx = i
+			} else if splitIdx != -1 {
+				break
+			}
+		}
+		if splitIdx != -1 {
+			out.WriteString(rest[:splitIdx])
+			out.WriteString("\r\n")
+			out.WriteByte(rest[splitIdx])
+			rest = rest[splitIdx+1:]
+			lineLen = 1
+			continue
+		}
+		if firstFoldable != -1 {
+			if lineLen+firstFoldable > mimeHardLineLimit {
+				return "", fmt.Errorf("exceeds RFC 5322 %d-byte line limit", mimeHardLineLimit)
+			}
+			out.WriteString(rest[:firstFoldable])
+			out.WriteString("\r\n")
+			out.WriteByte(rest[firstFoldable])
+			rest = rest[firstFoldable+1:]
+			lineLen = 1
+			continue
+		}
+		if lineLen+len(rest) > mimeHardLineLimit {
+			return "", fmt.Errorf("exceeds RFC 5322 %d-byte line limit", mimeHardLineLimit)
+		}
+		out.WriteString(rest)
+		break
+	}
+	return out.String(), nil
+}
+
+func firstLineLen(s string) int {
+	if idx := strings.Index(s, "\r\n"); idx >= 0 {
+		return idx
+	}
+	return len(s)
+}
+
+func foldAddressListHeader(name string, addrs []Address) (string, error) {
+	if len(addrs) == 0 {
+		return "", nil
+	}
+	formatted := make([]string, len(addrs))
+	for i, a := range addrs {
+		formatted[i] = a.String()
+	}
+	joined := strings.Join(formatted, ", ")
+	if len(name)+2+len(joined) <= mimeSoftLineLimit {
+		return name + ": " + joined, nil
+	}
+
+	var out strings.Builder
+	out.WriteString(name)
+	out.WriteString(": ")
+	lineLen := len(name) + 2
+
+	for i, addrStr := range formatted {
+		foldedAddr, err := foldSingleAddress(addrStr)
+		if err != nil {
+			return "", fmt.Errorf("%w: header %q %v", ErrInvalidMessage, name, err)
+		}
+		if i > 0 {
+			if lineLen+2+firstLineLen(foldedAddr) > mimeSoftLineLimit {
+				out.WriteString(",\r\n ")
+				lineLen = 1
+			} else {
+				out.WriteString(", ")
+				lineLen += 2
+			}
+		} else if lineLen+firstLineLen(foldedAddr) > mimeHardLineLimit {
+			s := out.String()
+			out.Reset()
+			out.WriteString(strings.TrimSuffix(s, " "))
+			out.WriteString("\r\n ")
+			lineLen = 1
+		}
+		out.WriteString(foldedAddr)
+		if nl := strings.LastIndex(foldedAddr, "\r\n"); nl >= 0 {
+			lineLen = len(foldedAddr) - (nl + 2)
+		} else {
+			lineLen += len(foldedAddr)
+		}
+	}
+
+	result := out.String()
+	for line := range strings.SplitSeq(result, "\r\n") {
+		if len(line) > mimeHardLineLimit {
+			return "", fmt.Errorf("%w: header %q exceeds RFC 5322 %d-byte line limit", ErrInvalidMessage, name, mimeHardLineLimit)
+		}
+	}
+	return result, nil
+}
+
 func formatAddressList(addrs []Address) string {
 	parts := make([]string, len(addrs))
 	for i, a := range addrs {
@@ -469,7 +725,7 @@ func hasControlChars(s string) bool {
 }
 
 func isValidMessageIDLocal(s string) bool {
-	if s == "" {
+	if s == "" || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
 		return false
 	}
 	for _, r := range s {
@@ -540,6 +796,10 @@ func (m *LogMailer) Send(ctx context.Context, msg Message) (SendResult, error) {
 type FailoverMailer struct {
 	Mailers []Mailer
 	Logger  *slog.Logger
+	// RetryOnUnknownDelivery opts into continuing failover even when a mailer
+	// returns ErrDeliveryUnknown (for example, lost acknowledgment after DATA
+	// or malformed HTTP 2xx response). Defaults to false to avoid duplicate delivery.
+	RetryOnUnknownDelivery bool
 }
 
 // NewFailoverMailer constructs a FailoverMailer that tries mailers in sequence.
@@ -551,14 +811,24 @@ func NewFailoverMailer(logger *slog.Logger, mailers ...Mailer) *FailoverMailer {
 }
 
 // Send attempts delivery through each mailer in order, stopping immediately on
-// context cancellation or the first successful delivery.
+// context cancellation, unknown delivery outcome (unless RetryOnUnknownDelivery
+// is true), or the first successful delivery.
 func (f *FailoverMailer) Send(ctx context.Context, msg Message) (SendResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(f.Mailers) == 0 {
 		return SendResult{}, ErrNoMailers
 	}
 	logger := cmp.Or(f.Logger, slog.Default())
 	var errs []error
 	for i, mailer := range f.Mailers {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if len(errs) > 0 {
+				return SendResult{}, errors.Join(append([]error{ctxErr}, errs...)...)
+			}
+			return SendResult{}, ctxErr
+		}
 		if mailer == nil {
 			errs = append(errs, fmt.Errorf("mailkit: failover mailer[%d] is nil", i))
 			continue
@@ -567,8 +837,18 @@ func (f *FailoverMailer) Send(ctx context.Context, msg Message) (SendResult, err
 		if err == nil {
 			return res, nil
 		}
-		if ctx.Err() != nil {
-			return SendResult{}, err
+		if errors.Is(err, ErrDeliveryUnknown) && !f.RetryOnUnknownDelivery {
+			logger.WarnContext(ctx, "mailkit failover: delivery outcome unknown, stopping failover",
+				"index", i,
+				"error", err,
+			)
+			return res, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return res, err
+			}
+			return res, errors.Join(ctxErr, err)
 		}
 		logger.WarnContext(ctx, "mailkit failover: mailer failed, trying next",
 			"index", i,
@@ -626,7 +906,10 @@ func (t *TransportMailer) Send(ctx context.Context, msg Message) (SendResult, er
 	if err := ValidateMessage(msg); err != nil {
 		return SendResult{}, err
 	}
-	email := LaravelEmailFromMessage(msg)
+	email, err := LaravelEmailFromMessageChecked(msg)
+	if err != nil {
+		return SendResult{}, err
+	}
 	if err := t.Transport.Send(ctx, email); err != nil {
 		return SendResult{}, err
 	}
@@ -681,7 +964,21 @@ func MessageFromLaravel(ctx context.Context, email *mail.Email) (Message, error)
 }
 
 // LaravelEmailFromMessage converts a mailkit.Message into a go.laravel.com/mail.Email.
+// Prefer LaravelEmailFromMessageChecked when attachment conversion errors must be handled explicitly.
 func LaravelEmailFromMessage(msg Message) *mail.Email {
+	email, _ := laravelEmailFromMessage(msg, false)
+	return email
+}
+
+// LaravelEmailFromMessageChecked converts a mailkit.Message into a go.laravel.com/mail.Email,
+// returning an error if any inline attachment fails to preserve its ContentID.
+// When an attachment specifies both Data and Path, populated Data takes precedence,
+// matching EncodeMIME and MailgunMailer.
+func LaravelEmailFromMessageChecked(msg Message) (*mail.Email, error) {
+	return laravelEmailFromMessage(msg, true)
+}
+
+func laravelEmailFromMessage(msg Message, strict bool) (*mail.Email, error) {
 	id := strings.TrimSpace(msg.IdempotencyKey)
 	if id == "" {
 		id = uuid.NewString()
@@ -699,9 +996,12 @@ func LaravelEmailFromMessage(msg Message) *mail.Email {
 		Headers: maps.Clone(msg.Headers),
 		Tags:    maps.Clone(msg.Tags),
 	}
-	for _, att := range msg.Attachments {
+	for i, att := range msg.Attachments {
 		ct := normalizedAttachmentContentType(att.ContentType)
 		cid := strings.TrimSpace(att.ContentID)
+		path := strings.TrimSpace(att.Path)
+		useData := len(att.Data) > 0 || path == ""
+
 		var a mail.Attachment
 		if cid != "" {
 			wire := struct {
@@ -715,29 +1015,37 @@ func LaravelEmailFromMessage(msg Message) *mail.Email {
 				ContentType: ct,
 				ContentID:   cid,
 			}
-			if att.Path != "" {
-				wire.URL = att.Path
-			} else {
+			if useData {
 				wire.Data = att.Data
+			} else {
+				wire.URL = path
 			}
-			if raw, err := json.Marshal(wire); err == nil {
-				if err := a.UnmarshalJSON(raw); err == nil {
-					email.Attachments = append(email.Attachments, a)
-					continue
+			raw, err := json.Marshal(wire)
+			if err == nil {
+				err = a.UnmarshalJSON(raw)
+			}
+			if err == nil && a.ContentID() == cid {
+				email.Attachments = append(email.Attachments, a)
+				continue
+			}
+			if strict {
+				if err == nil {
+					err = errors.New("inline content ID was not preserved")
 				}
+				return nil, fmt.Errorf("%w: attachment[%d] %q inline conversion failed: %v", ErrInvalidMessage, i, att.Filename, err)
 			}
 		}
-		if att.Path != "" {
-			a = mail.AttachURL(att.Path).As(att.Filename)
-		} else {
+		if useData {
 			a = mail.AttachData(att.Data, att.Filename)
+		} else {
+			a = mail.AttachURL(path).As(att.Filename)
 		}
 		if ct != "" {
 			a = a.WithMime(ct)
 		}
 		email.Attachments = append(email.Attachments, a)
 	}
-	return email
+	return email, nil
 }
 
 func normalizedAttachmentContentType(raw string) string {

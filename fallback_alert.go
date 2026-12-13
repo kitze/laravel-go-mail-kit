@@ -46,8 +46,8 @@ type FallbackAlertTransportConfig struct {
 	OnFailure func(ctx context.Context, failed *mail.Email, primaryErr error) error
 	// OnAlertError is optionally invoked if OnFailure or AlertTransport.Send fails.
 	OnAlertError func(ctx context.Context, primaryErr, alertErr error)
-	// AlertTimeout bounds alert dispatch when ctx hit DeadlineExceeded
-	// (default DefaultAlertTimeout).
+	// AlertTimeout bounds alert dispatch processing (default DefaultAlertTimeout).
+	// Callbacks and alert transports should cooperate with context cancellation.
 	AlertTimeout time.Duration
 	// Logger overrides the logger used for delivery and alert error logging
 	// (defaults to slog.Default()).
@@ -83,6 +83,9 @@ func (t *FallbackAlertTransport) Send(ctx context.Context, email *mail.Email) er
 	if primaryErr == nil {
 		return nil
 	}
+	if isAlertDispatch(ctx) {
+		return primaryErr
+	}
 
 	logger := cmp.Or(t.Config.Logger, slog.Default())
 	subject := ""
@@ -96,6 +99,7 @@ func (t *FallbackAlertTransport) Send(ctx context.Context, email *mail.Email) er
 
 	alertCtx, cancel := deriveAlertContext(ctx, t.Config.AlertTimeout)
 	defer cancel()
+	alertCtx = withAlertDispatch(alertCtx)
 
 	if t.Config.OnFailure != nil {
 		if alertErr := safeInvoke(func() error {
@@ -105,15 +109,22 @@ func (t *FallbackAlertTransport) Send(ctx context.Context, email *mail.Email) er
 				"primary_error", primaryErr,
 				"alert_error", alertErr,
 			)
-			if t.Config.OnAlertError != nil {
-				t.Config.OnAlertError(alertCtx, primaryErr, alertErr)
-			}
+			invokeOnAlertError(logger, alertCtx, t.Config.OnAlertError, primaryErr, alertErr)
 		}
 	}
 
 	if t.Config.AlertTransport != nil {
-		alertEmail := t.buildAlertEmail(alertCtx, email, primaryErr)
-		if alertEmail != nil {
+		var alertEmail *mail.Email
+		if buildErr := safeInvoke(func() error {
+			alertEmail = t.buildAlertEmail(alertCtx, email, primaryErr)
+			return nil
+		}); buildErr != nil {
+			logger.ErrorContext(alertCtx, "mailkit: fallback alert builder failed",
+				"primary_error", primaryErr,
+				"alert_error", buildErr,
+			)
+			invokeOnAlertError(logger, alertCtx, t.Config.OnAlertError, primaryErr, buildErr)
+		} else if alertEmail != nil {
 			if alertErr := safeInvoke(func() error {
 				return t.Config.AlertTransport.Send(alertCtx, alertEmail)
 			}); alertErr != nil {
@@ -121,9 +132,7 @@ func (t *FallbackAlertTransport) Send(ctx context.Context, email *mail.Email) er
 					"primary_error", primaryErr,
 					"alert_error", alertErr,
 				)
-				if t.Config.OnAlertError != nil {
-					t.Config.OnAlertError(alertCtx, primaryErr, alertErr)
-				}
+				invokeOnAlertError(logger, alertCtx, t.Config.OnAlertError, primaryErr, alertErr)
 			}
 		}
 	}
@@ -205,8 +214,8 @@ type FallbackAlertMailerConfig struct {
 	OnFailure func(ctx context.Context, failed Message, primaryErr error) error
 	// OnAlertError is optionally invoked if OnFailure or AlertMailer.Send fails.
 	OnAlertError func(ctx context.Context, primaryErr, alertErr error)
-	// AlertTimeout bounds alert dispatch when ctx hit DeadlineExceeded
-	// (default DefaultAlertTimeout).
+	// AlertTimeout bounds alert dispatch processing (default DefaultAlertTimeout).
+	// Callbacks and alert transports should cooperate with context cancellation.
 	AlertTimeout time.Duration
 	// Logger overrides the logger used for failure and alert error logging.
 	Logger *slog.Logger
@@ -245,6 +254,9 @@ func (m *FallbackAlertMailer) Send(ctx context.Context, msg Message) (SendResult
 	if primaryErr == nil {
 		return res, nil
 	}
+	if isAlertDispatch(ctx) {
+		return res, primaryErr
+	}
 
 	logger := cmp.Or(m.Config.Logger, slog.Default())
 	logger.ErrorContext(ctx, "mailkit: primary mailer failed",
@@ -254,6 +266,7 @@ func (m *FallbackAlertMailer) Send(ctx context.Context, msg Message) (SendResult
 
 	alertCtx, cancel := deriveAlertContext(ctx, m.Config.AlertTimeout)
 	defer cancel()
+	alertCtx = withAlertDispatch(alertCtx)
 
 	if m.Config.OnFailure != nil {
 		if alertErr := safeInvoke(func() error {
@@ -263,15 +276,23 @@ func (m *FallbackAlertMailer) Send(ctx context.Context, msg Message) (SendResult
 				"primary_error", primaryErr,
 				"alert_error", alertErr,
 			)
-			if m.Config.OnAlertError != nil {
-				m.Config.OnAlertError(alertCtx, primaryErr, alertErr)
-			}
+			invokeOnAlertError(logger, alertCtx, m.Config.OnAlertError, primaryErr, alertErr)
 		}
 	}
 
 	if m.Config.AlertMailer != nil {
-		alertMsg, ok := m.buildAlertMessage(alertCtx, msg, primaryErr)
-		if ok {
+		var alertMsg Message
+		var ok bool
+		if buildErr := safeInvoke(func() error {
+			alertMsg, ok = m.buildAlertMessage(alertCtx, msg, primaryErr)
+			return nil
+		}); buildErr != nil {
+			logger.ErrorContext(alertCtx, "mailkit: fallback alert builder failed",
+				"primary_error", primaryErr,
+				"alert_error", buildErr,
+			)
+			invokeOnAlertError(logger, alertCtx, m.Config.OnAlertError, primaryErr, buildErr)
+		} else if ok {
 			if alertErr := safeInvoke(func() error {
 				_, err := m.Config.AlertMailer.Send(alertCtx, alertMsg)
 				return err
@@ -280,14 +301,12 @@ func (m *FallbackAlertMailer) Send(ctx context.Context, msg Message) (SendResult
 					"primary_error", primaryErr,
 					"alert_error", alertErr,
 				)
-				if m.Config.OnAlertError != nil {
-					m.Config.OnAlertError(alertCtx, primaryErr, alertErr)
-				}
+				invokeOnAlertError(logger, alertCtx, m.Config.OnAlertError, primaryErr, alertErr)
 			}
 		}
 	}
 
-	return SendResult{}, primaryErr
+	return res, primaryErr
 }
 
 func (m *FallbackAlertMailer) buildAlertMessage(ctx context.Context, failed Message, primaryErr error) (Message, bool) {
@@ -332,6 +351,36 @@ func (m *FallbackAlertMailer) buildAlertMessage(ctx context.Context, failed Mess
 	}, true
 }
 
+type alertDispatchKey struct{}
+
+func withAlertDispatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, alertDispatchKey{}, true)
+}
+
+func isAlertDispatch(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(alertDispatchKey{}).(bool)
+	return v
+}
+
+func invokeOnAlertError(logger *slog.Logger, ctx context.Context, fn func(context.Context, error, error), primaryErr, alertErr error) {
+	if fn == nil {
+		return
+	}
+	if panicErr := safeInvoke(func() error {
+		fn(ctx, primaryErr, alertErr)
+		return nil
+	}); panicErr != nil {
+		logger.ErrorContext(ctx, "mailkit: OnAlertError callback panicked",
+			"primary_error", primaryErr,
+			"alert_error", alertErr,
+			"callback_error", panicErr,
+		)
+	}
+}
+
 func deriveAlertContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -340,9 +389,9 @@ func deriveAlertContext(ctx context.Context, timeout time.Duration) (context.Con
 		timeout = DefaultAlertTimeout
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		ctx = context.WithoutCancel(ctx)
 	}
-	return ctx, func() {}
+	return context.WithTimeout(ctx, timeout)
 }
 
 func safeInvoke(fn func() error) (err error) {
