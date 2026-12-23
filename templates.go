@@ -2,6 +2,7 @@ package mailkit
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"html/template"
 	"maps"
@@ -199,7 +200,7 @@ type RenderedEmail struct {
 }
 
 // Build implements go.laravel.com/mail.Mailable.
-func (r RenderedEmail) Build() mail.Message {
+func (r RenderedEmail) Build(_ context.Context) mail.Message {
 	return mail.Message{
 		Subject: r.Subject,
 		HTML:    r.HTML,
